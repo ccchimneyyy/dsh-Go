@@ -26495,14 +26495,56 @@ abstract class L10n {
   /// No description provided for @stateChatSyncInterrupted.
   ///
   /// In zh, this message translates to:
-  /// **'对话同步中断'**
+  /// **'消息同步失败'**
   String get stateChatSyncInterrupted;
 
   /// No description provided for @stateChatSynchronizing.
   ///
   /// In zh, this message translates to:
-  /// **'正在同步对话'**
+  /// **'正在同步消息…'**
   String get stateChatSynchronizing;
+
+  /// No description provided for @stateChatSyncSlow.
+  ///
+  /// In zh, this message translates to:
+  /// **'同步时间较长，仍在等待消息…'**
+  String get stateChatSyncSlow;
+
+  /// No description provided for @stateChatSyncBackoff.
+  ///
+  /// In zh, this message translates to:
+  /// **'将在 {seconds} 秒后重试同步消息'**
+  String stateChatSyncBackoff(int seconds);
+
+  /// No description provided for @stateChatRetryNow.
+  ///
+  /// In zh, this message translates to:
+  /// **'立即重试'**
+  String get stateChatRetryNow;
+
+  /// No description provided for @stateChatSynced.
+  ///
+  /// In zh, this message translates to:
+  /// **'消息已同步'**
+  String get stateChatSynced;
+
+  /// No description provided for @stateChatStopping.
+  ///
+  /// In zh, this message translates to:
+  /// **'正在停止生成…'**
+  String get stateChatStopping;
+
+  /// No description provided for @stateChatStopUnconfirmed.
+  ///
+  /// In zh, this message translates to:
+  /// **'尚未确认停止，可能仍在生成'**
+  String get stateChatStopUnconfirmed;
+
+  /// No description provided for @stateChatStopped.
+  ///
+  /// In zh, this message translates to:
+  /// **'已停止生成'**
+  String get stateChatStopped;
 
   /// No description provided for @stateChatSyncRetry.
   ///
@@ -26567,7 +26609,7 @@ abstract class L10n {
   /// No description provided for @stateChatStopFailed.
   ///
   /// In zh, this message translates to:
-  /// **'没能停下，再试一次'**
+  /// **'停止生成失败'**
   String get stateChatStopFailed;
 
   /// No description provided for @stateChatTurnEnded.

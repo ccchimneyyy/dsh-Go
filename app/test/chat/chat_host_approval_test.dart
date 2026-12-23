@@ -149,6 +149,18 @@ void main() {
     expect(h.b.answers, isEmpty);
   }));
 
+  test('host switch with selection cleared does not follow the old session on B', () => scenario((h) async {
+    h.container.read(activeHostProvider.notifier).select(_remote);
+    expect(h.container.read(currentSessionProvider), isNull);
+    await h.container.pump();
+    expect(h.state.controlReady, isFalse);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(h.b.follows, 0);
+    h.container.read(currentSessionProvider.notifier).select('S');
+    await h.ready(h.b);
+    expect(h.b.follows, 1);
+  }));
+
   test('host selection must not grant the same named B session auto approval', () => scenario((h) async {
     await h.enable();
     await h.select(_remote, h.b);
@@ -225,6 +237,35 @@ void main() {
     expect(h.state.questions.map((request) => request.eventId), ['question-A']);
     expect(h.a.answers, isEmpty);
     expect(h.b.answers, isEmpty);
+  }));
+
+  test('resuming a paused follow restores only requests still pending on the Host', () => scenario((h) async {
+    h.a.ask('still-pending');
+    h.a.host.sockets.last.event({
+      'type': 'waterfall',
+      'event': 'user-questions/request',
+      'eventId': 'answered-elsewhere',
+      'agentId': 'S',
+      'request': {
+        'questions': [
+          {'id': 'choice', 'question': 'Choose', 'options': <Object?>[]},
+        ],
+      },
+    });
+    await waitSync(() => h.state.singleQuestion != null && h.state.openApproval != null, 'requests');
+    final selection = h.container.read(currentSessionProvider.notifier);
+    selection.select('other');
+    final socket = h.a.host.sockets.last;
+    final follow = socket.received.lastWhere((f) => f['type'] == 'open' && f['endpoint'] == 'session/follow');
+    socket.send({'type': 'end', 'streamId': follow['streamId']});
+    await waitSync(() => !h.state.controlReady, 'paused follow');
+    socket.event({'type': 'cancel', 'eventId': 'answered-elsewhere'});
+    await waitSync(() => h.a.client.mux.pendingRequests.length == 1, 'answered question');
+    selection.select('S');
+    await h.ready(h.a);
+    expect(h.state.questions, isEmpty);
+    expect(h.state.openApproval?.eventId, 'still-pending');
+    expect(h.a.answers, isEmpty);
   }));
 
   test('same host follow replacement keeps unanswered requests', () => scenario((h) async {

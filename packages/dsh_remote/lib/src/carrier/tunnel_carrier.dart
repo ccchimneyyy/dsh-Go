@@ -674,6 +674,11 @@ class _TunnelLink implements DshMuxLink {
     _onFrame?.call(frame);
   }
 
+  static Map<String, Object?> _streamErrorDetails(Object error) => {
+    if (error is RemoteRpcException) ...asMapOrEmpty(error.details),
+    if (error is RemoteRpcException && error.retryable) 'retryable': true,
+  };
+
   void _queueEvent(RemoteEvent event) {
     final streamId = asString(asMap(event.data)?['streamId']);
     if (_closed || streamId == null || !_streams.contains(streamId)) return;
@@ -690,7 +695,7 @@ class _TunnelLink implements DshMuxLink {
         'error': {
           'code': error is RemoteRpcException ? error.code : 'INVALID_MESSAGE',
           'message': 'Remote stream transfer failed: $error',
-          'details': const <String, Object?>{},
+          'details': _streamErrorDetails(error),
         },
       });
     });
@@ -727,7 +732,9 @@ class _TunnelLink implements DshMuxLink {
       for (var index = 0; index < chunks!; index++) {
         if (_closed || !_streams.contains(streamId)) throw const DshClosedException('Stream cancelled');
         final remainingTime = _carrier.callTimeout - watch.elapsed;
-        if (remainingTime <= Duration.zero) throw const DshProtocolException('Remote stream transfer timed out');
+        if (remainingTime <= Duration.zero) {
+          throw const RemoteRpcException('RPC_TIMEOUT', 'Remote stream transfer timed out', retryable: true, isLocal: true);
+        }
         final chunk = asMapOrEmpty(
           await _rpc.call('harness.remote.transfer.read', {'transferId': id, 'index': index}, timeout: remainingTime),
         );
@@ -838,7 +845,7 @@ class _TunnelLink implements DshMuxLink {
               'error': {
                 'code': code,
                 'message': message,
-                'details': error is RemoteRpcException ? asMapOrEmpty(error.details) : const {},
+                'details': _streamErrorDetails(error),
               },
             });
           },

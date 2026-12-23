@@ -9,6 +9,7 @@ import 'package:dsh_app/pets/pet_signals.dart';
 import 'package:dsh_app/state/attachments.dart';
 import 'package:dsh_app/state/chat_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_client/dsh_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -390,6 +391,128 @@ void main() {
     expect(h.state.error, isNull);
   });
 
+  for (final recover in [false, true]) {
+    testWidgets('stop retry retires the unsent interrupt (new follow: $recover)', (tester) async {
+      final h = _Harness();
+      final a = h.client('A');
+      try {
+        h.select(a);
+        h.state;
+        await tester.pump();
+        a.running();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        final sent = h.chat.send('new turn', mode: SendMode.interrupt);
+        await tester.pump();
+        expect(h.state.pending.single.text, 'new turn');
+        await tester.pump(const Duration(seconds: 10));
+        final retry = h.chat.cancel();
+        a.wire.answer('session/cancel', 1);
+        if (recover) {
+          a.events.add(const ConnectionStateEvent(DshConnectionState.reconnecting));
+          a.running();
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 60));
+          expect(h.state.controlReady, isTrue);
+        }
+        a.wire.answer('session/cancel', 0);
+        await tester.pump();
+        await retry;
+        expect(await sent, isFalse);
+        expect(h.state.pending, isEmpty);
+        expect(a.wire.at('session/prompt'), isEmpty);
+        expect(h.state.stopping, !recover);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+  for (final sendNow in [true, false]) {
+    testWidgets('stop retry cannot abandon a removed prompt: sendNow=$sendNow', (tester) async {
+      final h = _Harness();
+      final a = h.client('A');
+      try {
+        h.select(a);
+        h.state;
+        await tester.pump();
+        a.running(inbox: ['first']);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        if (!sendNow) a.wire.hold.add('session/updateQueue');
+        final move = sendNow ? h.chat.sendNow(h.state.pending.single) : h.chat.cancel();
+        if (!sendNow) a.wire.answer('session/cancel', 0);
+        await tester.pump();
+        expect(a.wire.at('session/updateQueue'), hasLength(1));
+        await tester.pump(const Duration(seconds: 10));
+        expect(h.state.feedback, ChatFeedback.stopUnconfirmed);
+        final retry = h.chat.cancel();
+        a.wire.answer('session/cancel', 1);
+        await tester.pump();
+        if (sendNow) {
+          a.wire.answer('session/cancel', 0, oldFailure());
+        } else {
+          a.wire.answer('session/updateQueue', 0);
+        }
+        await tester.pump();
+        expect(a.wire.at('session/prompt'), hasLength(1));
+        expect(a.wire.at('session/updateQueue'), hasLength(1));
+        expect(await retry, isEmpty);
+        expect(await move, isEmpty);
+        expect(h.state.stopping, isTrue);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
+  test('a stop request retires an older send error before reporting rejection', () async {
+    final h = _Harness();
+    addTearDown(h.close);
+    final a = h.client('A');
+    await h.use(a);
+    await h.ready(a);
+    a.wire.hold.add('session/prompt');
+    final send = h.chat.send('steer');
+    await until(() => a.wire.at('session/prompt').isNotEmpty);
+    a.wire.answer('session/prompt', 0, oldFailure());
+    expect(await send, isFalse);
+    expect(h.state.error, isNotNull);
+    final stop = h.chat.cancel();
+    a.wire.answer('session/cancel', 0, oldFailure());
+    await stop;
+    expect(h.state.error, isNull);
+    expect(h.state.feedback, ChatFeedback.stopFailed);
+  });
+
+  for (final lateRefusal in [false, true]) {
+    testWidgets('stop distinguishes early transport loss from late refusal: late=$lateRefusal', (tester) async {
+      final h = _Harness();
+      final a = h.client('A');
+      try {
+        h.select(a);
+        h.state;
+        await tester.pump();
+        a.running();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 60));
+        final stop = h.chat.cancel();
+        if (lateRefusal) {
+          await tester.pump(const Duration(seconds: 10));
+          expect(h.state.feedback, ChatFeedback.stopUnconfirmed);
+          a.wire.answer('session/cancel', 0, oldFailure());
+        } else {
+          a.wire.at('session/cancel').single.done.completeError(const DshTransportException('lost reply'));
+        }
+        await tester.pump();
+        await stop;
+        expect(h.state.stopping, isFalse);
+        expect(h.state.feedback, lateRefusal ? ChatFeedback.stopFailed : ChatFeedback.stopUnconfirmed);
+      } finally {
+        await h.close();
+      }
+    });
+  }
+
   testWidgets('D5 same-client ten-second retry: first failure must not end second stop', (tester) async {
     final h = _Harness();
     final a = h.client('A');
@@ -404,7 +527,9 @@ void main() {
     final first = h.chat.cancel();
     await tester.pump(const Duration(seconds: 10));
     expect(h.state.stopping, isFalse);
+    expect(h.state.feedback, ChatFeedback.stopUnconfirmed);
     final second = h.chat.cancel();
+    expect(h.state.feedback, ChatFeedback.none);
     expect(a.wire.at('session/cancel'), hasLength(2));
     a.wire.answer('session/cancel', 0, oldFailure());
     await tester.pump();
@@ -416,6 +541,24 @@ void main() {
     await second;
     await h.close();
     expect(stopping, isTrue, reason: 'Ref and client are unchanged; an operation identity is also needed');
+  });
+
+  test('interrupt retires only its unsent bubble on a real mux reconnect', () async {
+    final h = _Harness();
+    addTearDown(h.close);
+    final a = h.client('A');
+    expect((await a.mux.start()).number, 1);
+    await h.use(a);
+    await h.ready(a);
+    final sent = h.chat.send('old interrupt', mode: SendMode.interrupt);
+    await until(() => a.wire.at('session/cancel').isNotEmpty);
+    a.mux.reconnect();
+    expect((await a.mux.ready()).number, 2);
+    await h.ready(a, inbox: ['other']);
+    a.wire.answer('session/cancel', 0);
+    expect(await sent, isFalse);
+    expect(h.state.pending.map((p) => p.text), ['other']);
+    expect(a.wire.at('session/prompt'), isEmpty);
   });
 
   test('D6 actual mux generation: late old failure must not end the new stop', () async {
@@ -441,6 +584,54 @@ void main() {
     a.wire.answer('session/cancel', 1);
     await second;
     expect(stopping, isTrue, reason: 'A real new mux ready generation did not rebuild the same client provider');
+  });
+
+  test('interrupt still reports a rejected stop when an intervening edit prevents steering', () async {
+    final h = _Harness();
+    addTearDown(h.close);
+    final a = h.client('A');
+    await h.use(a);
+    await h.ready(a);
+    var unchanged = true;
+    final sent = h.chat.send('draft', mode: SendMode.interrupt, checkDraft: ({required consume}) => unchanged);
+    await until(() => a.wire.at('session/cancel').isNotEmpty);
+    unchanged = false;
+    a.wire.answer('session/cancel', 0, oldFailure());
+    expect(await sent, isFalse);
+    expect(a.wire.at('session/prompt'), isEmpty);
+    expect(h.state.pending, isEmpty);
+    expect(h.state.feedback, ChatFeedback.stopFailed);
+  });
+
+  test('interrupt with a held upload cannot cancel after a session switch', () async {
+    final h = _Harness();
+    addTearDown(h.close);
+    final a = h.client('A');
+    a.wire.hold.add('fileUploads/upload');
+    await h.use(a);
+    await h.ready(a);
+    final selection = h.container.read(currentSessionProvider.notifier)..select('S');
+    final sent = h.chat.send(
+      'interrupt',
+      mode: SendMode.interrupt,
+      attachments: [DraftAttachment.sniff('notes.txt', Uint8List.fromList([65, 66, 67]))],
+      checkDraft: ({required consume}) => h.container.read(currentSessionProvider) == 'S',
+    );
+    await until(() => a.wire.at('fileUploads/upload').isNotEmpty);
+    selection.select('other');
+    a.wire.answer(
+      'fileUploads/upload',
+      0,
+      const RpcOk({
+        'receiptId': 'old-receipt',
+        'file': {'name': 'notes.txt', 'bytes': 3},
+      }),
+    );
+    await settle();
+    expect(a.wire.at('session/cancel'), isEmpty);
+    expect(await sent, isFalse);
+    expect(h.state.pending, isEmpty);
+    expect(a.wire.at('session/prompt'), isEmpty);
   });
 
   test('D7 putBack upload: retirement before receipt must prevent the following old prompt', () async {
@@ -538,6 +729,9 @@ void main() {
       expect(a.wire.closed, isFalse);
       peer.at('session/cancel').single.done.complete(const RpcOk(null));
       await old;
+      // The superseded draft can return before the real HTTP response.
+      // Drain that response before checking for late writes and closing.
+      await a.wire.at('session/cancel').single.done.future;
       _trace('D9-surviving-HTTP-interrupt', h, a, b);
       debugPrint('P12_REVIEW peerReceived=${jsonEncode(peer.received.map((c) => c.json).toList())}');
       expect(

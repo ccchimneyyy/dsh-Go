@@ -488,19 +488,30 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
     // Creation/model application can also await while the composer is edited,
     // even when the session's baseline is already available on return.
-    if (!ownsDraft() ||
-        _draftKey != sessionId ||
-        _input.text.trim() != typed ||
-        !identical(_drafts, drafts) ||
-        ref.read(composerQuoteProvider)[sessionId] != quote) {
-      return;
+    bool unchanged() =>
+        ownsDraft() &&
+        _draftKey == sessionId &&
+        _input.text.trim() == typed &&
+        identical(_drafts, drafts) &&
+        ref.read(composerQuoteProvider)[sessionId] == quote;
+    if (!unchanged()) return;
+    // Keep the draft intact until the prompt can actually leave. A slow
+    // stop or upload can outlive the connection or the original editor.
+    final wait = Object();
+    var submitted = false;
+    bool checkDraft({required bool consume}) {
+      if (!unchanged()) return false;
+      if (!consume) return true;
+      setState(() {
+        if (identical(_syncWait, wait)) _syncWait = null;
+        _drafts = const [];
+      });
+      _input.clear();
+      ref.read(composerQuoteProvider.notifier).clear(sessionId);
+      submitted = true;
+      return true;
     }
-    setState(() => _drafts = const []);
-    _input.clear();
-    ref.read(composerQuoteProvider.notifier).clear(sessionId);
 
-    // One open question and nothing else waiting: the text is its answer
-    // (a steer would wait behind the question).
     final current = ref.read(chatProvider(sessionId));
     final bool ok;
     if (current.singleQuestion case final request?
@@ -509,13 +520,26 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
             generate == null &&
             mode == SendMode.now &&
             current.openApproval == null) {
+      if (!checkDraft(consume: true)) return;
       ok = await chat.answer(request, [QuestionAnswer(request.questions.single.id, custom: text)]);
     } else {
-      ok = await chat.send(text, attachments: drafts, mode: mode);
+      final prepare = mode == SendMode.interrupt || drafts.isNotEmpty;
+      if (prepare) {
+        setState(() => _syncWait = wait);
+      } else if (!checkDraft(consume: true)) {
+        return;
+      }
+      try {
+        ok = await chat.send(text, attachments: drafts, mode: mode, checkDraft: prepare ? checkDraft : null);
+      } finally {
+        if (mounted && identical(_syncWait, wait)) setState(() => _syncWait = null);
+      }
       // A generation request, counted on top of its turn.
       if (ok && generate != null && mounted) ref.read(usageStatsProvider.notifier).count(UsageCount.gen);
     }
-    if (!ok && _sameConnection(client, generation)) _giveBack(sessionId, typed, drafts, quote: quote);
+    if (!ok && submitted && _sameConnection(client, generation)) {
+      _giveBack(sessionId, typed, drafts, quote: quote);
+    }
   }
 
   // A failed send belongs to the Host that accepted it. The controller may
@@ -1267,6 +1291,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                 streamLost: s.streamLost,
                 syncing: s.syncing,
                 resyncing: s.resyncing,
+                feedback: s.feedback,
+                retrySeconds: s.retrySeconds,
                 controlReady: s.controlReady,
                 connection: s.connection,
                 approval: s.openApproval,
@@ -1334,7 +1360,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         RuntimePhase.installed => l10n.commonStopped,
         _ => null,
       },
-      streamLost: chat?.streamLost ?? false,
       syncing: chat?.syncing ?? false,
       label: conn?.label ?? l10n.commonThisPhone,
       connection: chat?.connection,
@@ -1382,6 +1407,43 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     final error = sessionId == null ? _localError : chat?.error;
     // An error wins the slot; a notice shows when there is none.
     final notice = error == null && sessionId != null ? chat?.notice : null;
+    Widget? progress;
+    if (connected && sessionId != null && chat != null) {
+      if (!chat.controlReady) {
+        final waiting = chat.retrySeconds > 0;
+        progress = ErrorBanner(
+          info: !chat.streamLost,
+          busy: !chat.streamLost && !waiting,
+          message: chat.streamLost
+              ? error ?? l10n.stateChatSyncInterrupted
+              : waiting
+              ? l10n.stateChatSyncBackoff(chat.retrySeconds)
+              : chat.feedback == ChatFeedback.slowSync
+              ? l10n.stateChatSyncSlow
+              : l10n.stateChatSynchronizing,
+          action: chat.resyncing && !waiting
+              ? null
+              : (
+                  label: waiting ? l10n.stateChatRetryNow : l10n.stateChatSyncRetry,
+                  onPressed: () => unawaited(ref.read(chatProvider(sessionId).notifier).resync()),
+                ),
+        );
+      } else if (chat.stopping) {
+        progress = ErrorBanner(info: true, busy: true, message: l10n.stateChatStopping);
+      } else if (error == null &&
+          (chat.feedback == ChatFeedback.stopFailed || chat.feedback == ChatFeedback.stopUnconfirmed)) {
+        progress = ErrorBanner(
+          message: chat.feedback == ChatFeedback.stopFailed ? l10n.stateChatStopFailed : l10n.stateChatStopUnconfirmed,
+          action: (label: l10n.commonRetry, onPressed: _stop),
+        );
+      } else if (error == null) {
+        progress = switch (chat.feedback) {
+          ChatFeedback.synced => ErrorBanner(success: true, message: l10n.stateChatSynced),
+          ChatFeedback.stopped => ErrorBanner(success: true, message: l10n.stateChatStopped),
+          _ => null,
+        };
+      }
+    }
     // A phone on its side with the keyboard up keeps a strip of chat: the
     // header and the dock step aside until the keyboard goes, so the latest
     // messages stay in sight above the composer.
@@ -1576,24 +1638,8 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                     duration: AppMotion.of(context, AppMotion.standard),
                                     curve: AppMotion.std,
                                     alignment: Alignment.bottomCenter,
-                                    child: connected && sessionId != null && !(chat?.controlReady ?? true)
-                                        ? Padding(
-                                            padding: const EdgeInsets.only(bottom: 8),
-                                            child: ErrorBanner(
-                                              info: !(chat?.streamLost ?? false),
-                                              message: chat?.streamLost ?? false
-                                                  ? l10n.stateChatSyncInterrupted
-                                                  : l10n.stateChatSynchronizing,
-                                              action: chat?.resyncing ?? false
-                                                  ? null
-                                                  : (
-                                                      label: l10n.stateChatSyncRetry,
-                                                      onPressed: () {
-                                                        unawaited(ref.read(chatProvider(sessionId).notifier).resync());
-                                                      },
-                                                    ),
-                                            ),
-                                          )
+                                    child: progress != null
+                                        ? Padding(padding: const EdgeInsets.only(bottom: 8), child: progress)
                                         : error == null && notice == null
                                         ? const SizedBox(width: double.infinity)
                                         : notice != null
@@ -1697,6 +1743,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                                     running: chat?.running ?? false,
                                     stopping: chat?.stopping ?? false,
                                     sessionReady: chat?.controlReady ?? true,
+                                    syncFailed: chat?.streamLost ?? false,
                                     busy: _creating != null || _syncWait != null,
                                     // The header, the tool row and the strip
                                     // already say an approval waits: the hint
@@ -1816,7 +1863,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     required bool starting,
     required bool connected,
     String? idleLabel,
-    required bool streamLost,
     required bool syncing,
     required String label,
     required DshConnectionState? connection,
@@ -1831,9 +1877,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
           ? HeaderStatus(StatusTone.busy, appL10n.chatConnecting)
           : HeaderStatus(StatusTone.idle, idleLabel ?? appL10n.commonNotConnected);
     }
-    if (streamLost) {
-      return HeaderStatus(StatusTone.error, appL10n.chatDisconnected);
-    }
     switch (connection) {
       case DshConnectionState.reconnecting || DshConnectionState.connecting:
         return HeaderStatus(StatusTone.warn, appL10n.chatReconnecting);
@@ -1842,7 +1885,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       default:
         break;
     }
-    if (syncing) return HeaderStatus(StatusTone.busy, appL10n.stateChatSynchronizing);
+    if (syncing) return HeaderStatus(StatusTone.ok, label);
     if (stopping) return HeaderStatus(StatusTone.busy, appL10n.commonStopping);
     if (waiting) {
       return HeaderStatus(StatusTone.warn, appL10n.commonWaitingApproval, spoken: spoken);

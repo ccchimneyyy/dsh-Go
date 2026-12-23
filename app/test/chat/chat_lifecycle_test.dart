@@ -1,7 +1,9 @@
 import 'dart:async';
 
+import 'package:dsh_app/state/attachments.dart';
 import 'package:dsh_app/state/chat_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/notify_state.dart' show appForegroundProvider;
 import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_app/ui/share/share_entry.dart';
 import 'package:dsh_app/ui/share/share_card.dart';
@@ -16,7 +18,13 @@ import 'support/harness.dart';
 /// Connection states played by the test.
 class _Mux extends DshMux {
   _Mux(super.carrier);
+  @override
+  DshConnectionState state = DshConnectionState.idle;
   final connection = StreamController<DshConnectionState>.broadcast();
+  final events = StreamController<HostEvent>.broadcast();
+
+  @override
+  Stream<HostEvent> get hostEvents => events.stream;
 
   @override
   Stream<DshConnectionState> get states => connection.stream;
@@ -28,6 +36,12 @@ class _Client extends DshClient {
   final watches = <StreamController<DshEvent>>[];
   int cancellations = 0;
   final optionsSeen = <WatchOptions>[];
+  final answered = <String>[];
+
+  @override
+  Future<void> respondApproval(ApprovalRequest request, ApprovalDecision decision) async {
+    answered.add(request.eventId);
+  }
   String? requestId;
 
   @override
@@ -181,6 +195,127 @@ void main() {
     expect(disposed, 1);
   });
 
+  testWidgets('opening during reconnect shows the existing Host state before the snapshot', (tester) async {
+    final client = _Client();
+    client.mux.state = DshConnectionState.reconnecting;
+    final container = _container(client);
+    try {
+      final sub = container.listen(chatProvider('a'), (_, _) {});
+      expect(sub.read().connection, DshConnectionState.reconnecting);
+      expect(sub.read().controlReady, isFalse);
+    } finally {
+      container.dispose();
+      await tester.pump();
+    }
+  });
+
+  testWidgets('fresh overlay session releases its follow after an unselected timeout', (tester) async {
+    final client = _Client();
+    final container = ProviderContainer(
+      overrides: [
+        activeConnectionProvider.overrideWithValue(AsyncData(HostConnection(client: client, isLocal: false))),
+        currentSessionProvider.overrideWith(() => FixedSession('other')),
+      ],
+    );
+    try {
+      container.listen(chatProvider('a'), (_, _) {});
+      final chat = container.read(chatProvider('a').notifier);
+      final ready = chat.waitForBackgroundSync(() => true);
+      expect(client.watches, hasLength(1));
+      await tester.pump(const Duration(seconds: 11));
+      expect(await ready, isFalse);
+      expect(client.cancellations, 1);
+      client.mux.connection.add(DshConnectionState.connected);
+      await tester.pump();
+      expect(client.watches, hasLength(1));
+      final retry = chat.waitForBackgroundSync(() => true);
+      expect(client.watches, hasLength(2));
+      client.watches.last.add(_snapshot('内容'));
+      await tester.pump();
+      expect(await retry, isTrue);
+    } finally {
+      container.dispose();
+      await tester.pump();
+    }
+  });
+
+  testWidgets('paused follow preserves a queued attachment past a minute', (tester) async {
+    final client = _Client();
+    final container = ProviderContainer(
+      overrides: [
+        activeConnectionProvider.overrideWithValue(AsyncData(HostConnection(client: client, isLocal: false))),
+        currentSessionProvider.overrideWith(() => FixedSession('a')),
+      ],
+    );
+    try {
+      final sub = container.listen(chatProvider('a'), (_, _) {});
+      client.watches.single.add(_snapshot('内容'));
+      client.watches.single.add(const SessionStatusEvent('a', true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 40));
+      final image = DraftAttachment.sniff('cat.png', tinyPng);
+      final chat = container.read(chatProvider('a').notifier);
+      expect(await chat.send('排队', mode: SendMode.queue, attachments: [image]), isTrue);
+      final selection = container.read(currentSessionProvider.notifier)..select('b');
+      client.mux.connection.add(DshConnectionState.reconnecting);
+      await tester.pump();
+      expect(client.cancellations, 1);
+      sub.close();
+      await tester.pump(const Duration(seconds: 61));
+      await tester.pump();
+      selection.select('a');
+      final resumed = container.listen(chatProvider('a'), (_, _) {});
+      await tester.pump();
+      expect(client.watches, hasLength(2));
+      client.watches.last.add(_snapshot('内容'));
+      await tester.pump();
+      expect(resumed.read().pending.single.attachments.single, same(image));
+    } finally {
+      container.dispose();
+      await tester.pump();
+    }
+  });
+
+  testWidgets('quiet mode pauses a deselected remote turn until selected again', (tester) async {
+    final client = _Client();
+    final container = ProviderContainer(
+      overrides: [
+        activeConnectionProvider.overrideWithValue(AsyncData(HostConnection(client: client, isLocal: false))),
+        currentSessionProvider.overrideWith(() => FixedSession('a')),
+      ],
+    );
+    try {
+      final sub = container.listen(chatProvider('a'), (_, _) {});
+      client.watches.single.add(_snapshot('内容'));
+      client.watches.single.add(const SessionStatusEvent('a', true));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 40));
+      expect(sub.read().running, isTrue);
+      container.read(chatProvider('a').notifier).setAutoApprove(true);
+      container.read(currentSessionProvider.notifier).select('b');
+      container.read(appForegroundProvider.notifier).set(false);
+      await tester.pump(ChatController.quietAfter);
+      expect(client.cancellations, 1);
+      expect(client.watches, hasLength(1));
+      sub.close();
+      await tester.pump(const Duration(seconds: 61));
+      for (final id in ['b', 'a']) {
+        client.mux.events.add(ApprovalRequestedEvent(ApprovalRequest(eventId: 'ask-$id', sessionId: id, toolName: 'read')));
+      }
+      await tester.pump();
+      expect(client.answered, ['ask-a']);
+      expect(container.read(chatProvider('a')).autoApprove, isTrue);
+      container.read(appForegroundProvider.notifier).set(true);
+      container.read(currentSessionProvider.notifier).select('a');
+      await tester.pump();
+      expect(client.watches, hasLength(2));
+      expect(client.optionsSeen.last.assistantStream, isTrue);
+    } finally {
+      container.dispose();
+      await tester.pump();
+    }
+  });
+
   testWidgets('a lost stream follows again once reconnected, keeping what it had', (tester) async {
     final client = _Client();
     final container = _container(client);
@@ -193,7 +328,7 @@ void main() {
     client.watches.single.addError(StateError('gone'));
     await client.watches.single.close();
     await tester.pump();
-    expect(sub.read().error, '对话同步中断');
+    expect(sub.read().error, '消息同步失败');
     expect(sub.read().streamLost, isTrue);
     expect(sub.read().items.whereType<UserChatItem>().single.text, '旧内容');
     expect(sub.read().pending, hasLength(1));

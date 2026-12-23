@@ -206,11 +206,21 @@ class _NoticeKey extends StatelessWidget {
 /// `ChatState.error` 的行内横幅:浮在输入条上方,可关闭。
 /// [info] 用于 `ChatState.notice`:提示而非失败,换成信息色和图标。
 class ErrorBanner extends StatelessWidget {
-  const ErrorBanner({super.key, required this.message, this.onDismiss, this.info = false, this.action});
+  const ErrorBanner({
+    super.key,
+    required this.message,
+    this.onDismiss,
+    this.info = false,
+    this.action,
+    this.busy = false,
+    this.success = false,
+  });
 
   final String message;
   final VoidCallback? onDismiss;
   final bool info;
+  final bool busy;
+  final bool success;
   final NoticeAction? action;
 
   @override
@@ -218,9 +228,11 @@ class ErrorBanner extends StatelessWidget {
     final l10n = context.l10n;
     final theme = Theme.of(context);
     final dsh = DshColors.of(context);
-    final container = info ? dsh.infoContainer : dsh.dangerContainer;
-    final accent = info ? dsh.info : dsh.danger;
-    final onContainer = info ? dsh.onInfoContainer : dsh.onDangerContainer;
+    final (container, accent, onContainer, icon) = switch ((success, info)) {
+      (true, _) => (dsh.successContainer, dsh.success, dsh.onSuccessContainer, AppIcons.success),
+      (_, true) => (dsh.infoContainer, dsh.info, dsh.onInfoContainer, AppIcons.info),
+      _ => (dsh.dangerContainer, dsh.danger, dsh.onDangerContainer, AppIcons.error),
+    };
     return Semantics(
       liveRegion: true,
       child: DecoratedBox(
@@ -239,7 +251,10 @@ class ErrorBanner extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
           child: Row(
             children: [
-              Icon(info ? AppIcons.info : AppIcons.error, size: 17, color: accent),
+              if (busy)
+                SizedBox.square(dimension: 17, child: CircularProgressIndicator(strokeWidth: 2, color: accent))
+              else
+                Icon(icon, size: 17, color: accent),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(

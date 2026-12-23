@@ -346,6 +346,23 @@ void main() {
       expect(host.rpcMethods, contains('harness.remote.transfer.read'));
     });
 
+    test('lost follow acknowledgement retries after the 15 second deadline on the same mux', () async {
+      final client = await account.connectHost(await signInAndFindHost(), muxOptions: fastMux);
+      final generation = client.mux.generation;
+      final opened = <FakeHostStream>[];
+      host.dropFollowAck = true;
+      host.onOpen = (stream) {
+        opened.add(stream);
+        host.dropFollowAck = false;
+        if (opened.length > 1) stream.push(followSnapshot('session-1'));
+      };
+      final snapshot = await client.watch('session-1').firstWhere((e) => e is SessionSnapshotEvent);
+      expect(snapshot, isA<SessionSnapshotEvent>());
+      expect(opened, hasLength(2));
+      expect(opened.first.closed, isTrue);
+      expect(client.mux.generation, same(generation));
+    });
+
     test('a dropped connection reconnects with a new generation and resyncs watch()', () async {
       final target = await signInAndFindHost();
       final states = <RemoteConnectionPhase>[];

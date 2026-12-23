@@ -15228,10 +15228,33 @@ class L10nEn extends L10n {
   String get stateChatImagesTooLarge => 'Images are too large. Send fewer at once.';
 
   @override
-  String get stateChatSyncInterrupted => 'Chat sync interrupted';
+  String get stateChatSyncInterrupted => 'Couldn’t sync messages';
 
   @override
-  String get stateChatSynchronizing => 'Syncing chat';
+  String get stateChatSynchronizing => 'Syncing messages…';
+
+  @override
+  String get stateChatSyncSlow => 'Still waiting for messages…';
+
+  @override
+  String stateChatSyncBackoff(int seconds) {
+    return 'Retrying message sync in ${seconds}s';
+  }
+
+  @override
+  String get stateChatRetryNow => 'Retry now';
+
+  @override
+  String get stateChatSynced => 'Messages synced';
+
+  @override
+  String get stateChatStopping => 'Stopping generation…';
+
+  @override
+  String get stateChatStopUnconfirmed => 'Stop not confirmed. Generation may continue.';
+
+  @override
+  String get stateChatStopped => 'Generation stopped';
 
   @override
   String get stateChatSyncRetry => 'Sync again';
@@ -15265,7 +15288,7 @@ class L10nEn extends L10n {
   String get stateSendFailed => 'Couldn’t send';
 
   @override
-  String get stateChatStopFailed => 'Couldn’t stop. Try again.';
+  String get stateChatStopFailed => 'Couldn’t stop generation.';
 
   @override
   String get stateChatTurnEnded => 'This turn has ended. Your message will start a new turn.';

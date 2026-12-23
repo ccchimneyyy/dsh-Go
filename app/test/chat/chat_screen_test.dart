@@ -138,16 +138,44 @@ void main() {
     expect(chat.allowed.last(), isFalse);
   });
 
-  testWidgets('a lost stream is announced as disconnected', (tester) async {
+  testWidgets('stop confirmation temporarily takes precedence over an older notice', (tester) async {
+    final harness = ChatHarness(
+      session: 's1',
+      states: {'s1': const ChatState(loading: false, notice: '已作为文件发送', feedback: ChatFeedback.stopped)},
+    );
+    await pumpScreen(tester, harness);
+    expect(find.text('已停止生成'), findsOneWidget);
+    final chat = harness.controllers['s1']!;
+    chat.emit(chat.state.copyWith(feedback: ChatFeedback.none));
+    await pumpFrames(tester);
+    expect(find.text('已作为文件发送'), findsOneWidget);
+  });
+
+  testWidgets('a message error takes precedence over the stop retry action', (tester) async {
+    final harness = ChatHarness(
+      session: 's1',
+      states: {'s1': const ChatState(loading: false, running: true, feedback: ChatFeedback.stopFailed)},
+    );
+    await pumpScreen(tester, harness);
+    expect(find.text('停止生成失败'), findsOneWidget);
+    final chat = harness.controllers['s1']!;
+    chat.emit(chat.state.copyWith(error: '发送失败'));
+    await pumpFrames(tester);
+    expect(find.text('发送失败'), findsOneWidget);
+    expect(find.text('重试'), findsNothing);
+  });
+
+  testWidgets('a failed message sync keeps the connected Host label', (tester) async {
     await pumpScreen(
       tester,
       ChatHarness(
         session: 's1',
-        states: {'s1': const ChatState(loading: false, streamLost: true, error: '对话同步中断')},
+        states: {'s1': const ChatState(loading: false, streamLost: true, syncing: true, error: '消息同步失败')},
       ),
     );
-    expect(find.text('连接已断开'), findsOneWidget);
-    expect(find.text('对话同步中断'), findsOneWidget);
+    expect(find.text('连接已断开'), findsNothing);
+    expect(find.text('本机'), findsOneWidget);
+    expect(find.text('消息同步失败'), findsOneWidget);
   });
 
   testWidgets('local startup has its own header and empty-state copy', (tester) async {

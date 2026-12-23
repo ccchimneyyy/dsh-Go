@@ -1121,8 +1121,11 @@ class SessionFollowEpoch {
 /// The session is waiting for a complete snapshot in [epoch]. A connected mux
 /// alone does not make the previous running state or inbox current.
 final class SessionSyncEvent extends DshEvent {
-  const SessionSyncEvent(this.epoch);
+  const SessionSyncEvent(this.epoch, {this.retry});
   final SessionFollowEpoch epoch;
+
+  /// Wakes only this particular backoff. Calling again after it ended is harmless.
+  final ({Duration delay, void Function() now})? retry;
 }
 
 /// Raw follow frame whose `type` this client does not know.

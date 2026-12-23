@@ -92,6 +92,7 @@ class SyncHarness {
   static Future<SyncHarness> start({
     List<Override> overrides = const [],
     bool initialSnapshot = true,
+    MuxOptions muxOptions = _muxOptions,
     ReplyHold? hold,
     void Function(DshEvent)? observe,
   }) async {
@@ -101,7 +102,7 @@ class SyncHarness {
     final carrier = DshHttpCarrier(connection);
     final transport = hold == null ? carrier : HeldReplyCarrier(carrier, hold);
     final client = observe == null
-        ? DshClient.withCarrier(transport, muxOptions: _muxOptions)
+        ? DshClient.withCarrier(transport, muxOptions: muxOptions)
         : ObservedSyncClient(transport, observe);
     await client.mux.ready();
     final h = SyncHarness(host, client);
@@ -171,10 +172,13 @@ class SyncHarness {
     backendRun = 2; // Backend advances independently; its new snapshot is held.
     switch (phase) {
       case 'terminal-follow-error':
-        followMode = 'error';
-        failFollow(follows.last.socket, follows.last.id);
-        await waitSync(() => state.streamLost, 'six follow failures');
-        expect(follows.length, 6);
+        follows.last.socket.send({
+          'type': 'error',
+          'streamId': follows.last.id,
+          'error': {'code': 'METHOD_NOT_ALLOWED', 'message': 'permanent failure'},
+        });
+        await waitSync(() => state.streamLost, 'permanent failure');
+        expect(follows.length, 1);
         expect(client.mux.state, DshConnectionState.connected);
         expect(client.mux.generation!.number, 1);
       case 'same-generation-follow-retry':

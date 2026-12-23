@@ -14477,10 +14477,33 @@ class L10nZh extends L10n {
   String get stateChatImagesTooLarge => '图片太大，少选几张再发';
 
   @override
-  String get stateChatSyncInterrupted => '对话同步中断';
+  String get stateChatSyncInterrupted => '消息同步失败';
 
   @override
-  String get stateChatSynchronizing => '正在同步对话';
+  String get stateChatSynchronizing => '正在同步消息…';
+
+  @override
+  String get stateChatSyncSlow => '同步时间较长，仍在等待消息…';
+
+  @override
+  String stateChatSyncBackoff(int seconds) {
+    return '将在 $seconds 秒后重试同步消息';
+  }
+
+  @override
+  String get stateChatRetryNow => '立即重试';
+
+  @override
+  String get stateChatSynced => '消息已同步';
+
+  @override
+  String get stateChatStopping => '正在停止生成…';
+
+  @override
+  String get stateChatStopUnconfirmed => '尚未确认停止，可能仍在生成';
+
+  @override
+  String get stateChatStopped => '已停止生成';
 
   @override
   String get stateChatSyncRetry => '重新同步';
@@ -14513,7 +14536,7 @@ class L10nZh extends L10n {
   String get stateSendFailed => '发送失败';
 
   @override
-  String get stateChatStopFailed => '没能停下，再试一次';
+  String get stateChatStopFailed => '停止生成失败';
 
   @override
   String get stateChatTurnEnded => '这一轮已经结束，消息会作为新一轮发送';

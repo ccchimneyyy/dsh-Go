@@ -105,8 +105,22 @@
   "stateChatAttachmentInvalid": "这个附件发不了",
   "stateChatForkUnavailable": "这里不能分叉",
   "stateChatImagesTooLarge": "图片太大，少选几张再发",
-  "stateChatSyncInterrupted": "对话同步中断",
-  "stateChatSynchronizing": "正在同步对话",
+  "stateChatSyncInterrupted": "消息同步失败",
+  "stateChatSynchronizing": "正在同步消息…",
+  "stateChatSyncSlow": "同步时间较长，仍在等待消息…",
+  "stateChatSyncBackoff": "将在 {seconds} 秒后重试同步消息",
+  "@stateChatSyncBackoff": {
+    "placeholders": {
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "stateChatRetryNow": "立即重试",
+  "stateChatSynced": "消息已同步",
+  "stateChatStopping": "正在停止生成…",
+  "stateChatStopUnconfirmed": "尚未确认停止，可能仍在生成",
+  "stateChatStopped": "已停止生成",
   "stateChatSyncRetry": "重新同步",
   "stateChatSyncRequired": "对话尚未同步，请重新同步后再试",
   "stateChatAutoApproveFailed": "自动允许失败",
@@ -117,7 +131,7 @@
   "stateAttachmentUploadFailed": "附件上传失败",
   "stateChatImageModelRequired": "当前模型看不了图片，换成 V4.1 Flash 再发",
   "stateSendFailed": "发送失败",
-  "stateChatStopFailed": "没能停下，再试一次",
+  "stateChatStopFailed": "停止生成失败",
   "stateChatTurnEnded": "这一轮已经结束，消息会作为新一轮发送",
   "stateChatSteerFailed": "插话失败",
   "stateChatUndoTooLate": "来不及了，AI 已经读到这条消息",

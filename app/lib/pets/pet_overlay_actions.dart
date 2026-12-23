@@ -126,7 +126,9 @@ class PetOverlayActions {
         final target = ref.read(petStateProvider).target;
         if (target != PetTarget(host!, session)) return false;
         final chat = ref.read(chatProvider(session).notifier);
-        if (!await chat.waitForSync() || !ref.mounted || ref.read(activeHostProvider) != host) return false;
+        bool current() =>
+            ref.mounted && ref.read(activeHostProvider) == host && ref.read(petStateProvider).target == target;
+        if (!await chat.waitForBackgroundSync(current) || !current()) return false;
         final returned = await chat.cancel();
         if (ref.mounted) {
           for (final prompt in returned) {
@@ -193,7 +195,7 @@ class PetOverlayActions {
       final id = fresh ? offer.created ??= await ref.read(sessionsProvider.notifier).create() : offer.sessionId!;
       if (!_current(offer)) return problem(appL10n.petActionTargetChanged);
       final chat = ref.read(chatProvider(id).notifier);
-      if (!await chat.waitForSync(isCurrent: () => _current(offer)) || !_current(offer)) {
+      if (!await chat.waitForBackgroundSync(() => _current(offer)) || !_current(offer)) {
         return problem(appL10n.commonEngineUnreachable);
       }
       final state = ref.read(chatProvider(id));
