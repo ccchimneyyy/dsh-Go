@@ -134,7 +134,13 @@ class FakeChatController extends ChatController {
   void emit(ChatState next) => state = next;
 
   @override
-  Future<bool> send(String text, {List<DraftAttachment> attachments = const [], SendMode mode = SendMode.now}) async {
+  Future<bool> send(
+    String text, {
+    List<DraftAttachment> attachments = const [],
+    SendMode mode = SendMode.now,
+    bool Function({required bool consume})? checkDraft,
+  }) async {
+    if (checkDraft?.call(consume: true) == false) return false;
     sent.add(text);
     sentAttachments.add(attachments);
     sentModes.add(mode);

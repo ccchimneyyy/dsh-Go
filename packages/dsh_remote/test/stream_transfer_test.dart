@@ -48,6 +48,32 @@ void main() {
     expect(host.connections.values.every((c) => c.transfers.isEmpty), isTrue);
   });
 
+  for (final rateLimited in [true, false]) {
+    test('interactive follow recovers a chunked first frame: rateLimited=$rateLimited', () async {
+      host.capabilities.add('harness.remote.stream.transfer.v1');
+      host.rejectNextRead = rateLimited;
+      var opens = 0;
+      host.onOpen = (stream) {
+        opens++;
+        stream.pushTransferred(followSnapshot('session-1'));
+      };
+      if (!rateLimited) {
+        host.transferRead = (chunk) async {
+          if (opens == 1) await Future<void>.delayed(const Duration(seconds: 35));
+          return chunk;
+        };
+      }
+      final client = await connect();
+      final generation = client.mux.generation;
+      await client
+          .watch('session-1', options: const WatchOptions(keepRetrying: true))
+          .firstWhere((event) => event is SessionSnapshotEvent);
+      expect(opens, rateLimited ? 2 : 1);
+      expect(client.mux.generation, same(generation));
+      expect(host.connections.values.every((c) => c.transfers.isEmpty), isTrue);
+    }, timeout: const Timeout(Duration(seconds: 50)));
+  }
+
   test('invalid transferred frame is refused and its Host allocation is released', () async {
     host.capabilities.add('harness.remote.stream.transfer.v1');
     host.onOpen = (s) => s.pushTransferred('bad', changeFrame: (frame) => {...frame, 'streamId': 'another-stream'});

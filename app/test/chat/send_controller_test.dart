@@ -222,7 +222,7 @@ void main() {
     test('interrupt: a stop that fails sends it as an interjection', () async {
       client.events.add(const SessionStatusEvent('s1', true));
       await settle();
-      client.cancelError = const DshCarrierLostException('gone');
+      client.cancelError = StateError('refused');
       expect(await chat().send('停一下', mode: SendMode.interrupt), isTrue);
       expect(client.calls, ['cancel', 'prompt:steer:停一下']);
       final pending = state().pending.single;
@@ -270,13 +270,13 @@ void main() {
       expect(state().stopping, isFalse);
     });
 
-    test('a failed stop gives the key back with short copy', () async {
+    test('a failed stop gives the key back with retry feedback', () async {
       client.events.add(const SessionStatusEvent('s1', true));
       await settle();
       client.cancelError = StateError('raw');
       await chat().cancel();
       expect(state().stopping, isFalse);
-      expect(state().error, '没能停下，再试一次');
+      expect(state().feedback, ChatFeedback.stopFailed);
     });
 
     testWidgets('a turn still going after ten seconds gets the key back', (tester) async {
@@ -694,7 +694,7 @@ void main() {
       expect(await chat().sendNow(bubble('用中文')), isEmpty);
       expect(client.calls, ['remove:i-用中文', 'cancel', 'prompt:steer:用中文']);
       expect(state().stopping, isFalse);
-      expect(state().error, '没能停下，再试一次');
+      expect(state().feedback, ChatFeedback.stopFailed);
     });
 
     test('立即发送: not back in goes to the caller, bubble gone', () async {
@@ -775,7 +775,7 @@ void main() {
       client.cancelError = StateError('raw');
       await chat().cancel();
       expect(client.calls, ['cancel']);
-      expect(state().error, '没能停下，再试一次');
+      expect(state().feedback, ChatFeedback.stopFailed);
     });
 
     test('stop: a last prompt that cannot go again stays put', () async {
@@ -786,6 +786,79 @@ void main() {
       await chat().cancel();
       expect(client.calls, ['cancel']);
     });
+
+    test('a delayed steer cannot hide a newer stop confirmation', () async {
+      log('turn/start', {'turn': 1});
+      await settle();
+      client.cancelError = StateError('refused');
+      final reply = client.promptResult = Completer<String>();
+      final sent = chat().send('停一下', mode: SendMode.interrupt);
+      await settle();
+      expect(client.calls, ['cancel', 'prompt:steer:停一下']);
+      client.cancelError = null;
+      await chat().cancel();
+      log('turn/end', {
+        'turn': 1,
+        'reason': {
+          'kind': 'aborted',
+          'reason': {'kind': 'user'},
+        },
+      });
+      await settle();
+      expect(state().feedback, ChatFeedback.stopped);
+      reply.complete(client.prompts.single.requestId!);
+      expect(await sent, isTrue);
+      expect(state().error, isNull);
+      expect(state().feedback, ChatFeedback.stopped);
+    });
+
+    test('interrupt: uncertain stop still confirms after steering', () async {
+      log('turn/start', {'turn': 1});
+      await settle();
+      client.cancelError = const DshCarrierLostException('gone');
+      expect(await chat().send('停一下', mode: SendMode.interrupt), isTrue);
+      expect(client.calls, ['cancel', 'prompt:steer:停一下']);
+      expect(state().pending.single.mode, SendMode.steer);
+      expect(state().error, isNull);
+      expect(state().feedback, ChatFeedback.stopUnconfirmed);
+      log('turn/end', {
+        'turn': 1,
+        'reason': {
+          'kind': 'aborted',
+          'reason': {'kind': 'user'},
+        },
+      });
+      await settle();
+      expect(state().feedback, ChatFeedback.stopped);
+    });
+
+    for (final earlyIdle in [false, true]) {
+      test('stop confirms a delayed turn start (early idle: $earlyIdle)', () async {
+        client.events.add(const SessionStatusEvent('s1', true));
+        await settle();
+        await chat().cancel();
+        if (earlyIdle) {
+          client.events.add(const SessionStatusEvent('s1', false));
+          await settle();
+        }
+        log('turn/start', {'turn': 1});
+        log('turn/end', {
+          'turn': 1,
+          'reason': {
+            'kind': 'aborted',
+            'reason': {'kind': 'user'},
+          },
+        });
+        await settle();
+        expect(state().feedback, ChatFeedback.stopped);
+        client.events.add(const SessionStatusEvent('s1', true));
+        await settle();
+        expect(state().feedback, ChatFeedback.none);
+        log('turn/start', {'turn': 2});
+        await settle();
+        expect(state().feedback, ChatFeedback.none);
+      });
+    }
 
     test('stopping ends with the turn, even when the next starts at once', () async {
       client.events.add(const SessionStatusEvent('s1', true));

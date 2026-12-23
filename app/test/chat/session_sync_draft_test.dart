@@ -259,10 +259,11 @@ void main() {
         await settleIo(tester, () => h.follows.length == 2);
         expect(h.container.read(currentSessionProvider), 'T');
         expect(tester.widget<Composer>(find.byType(Composer)).busy, isTrue);
+        await settleIo(tester, () => old.socket.received.any((f) => f['type'] == 'cancel' && f['streamId'] == old.id));
         switch (outcome) {
           case 'snapshot':
             await tester.runAsync(() async => old.socket.item(old.id, syncSnapshot(1)));
-            await settleIo(tester, () => h.state.controlReady);
+            expect(h.state.controlReady, isFalse);
           case 'timeout':
             await tester.pump(const Duration(milliseconds: 7500));
             expect(h.state.notice, isNull, reason: 'The retired wait no longer owns timeout feedback');
@@ -274,7 +275,7 @@ void main() {
                 'error': {'code': 'session/denied', 'message': 'Controlled old-session failure'},
               });
             });
-            await settleIo(tester, () => h.state.streamLost);
+            expect(h.state.streamLost, isFalse);
         }
         await tester.pump();
         expect(tester.widget<Composer>(find.byType(Composer)).busy, isTrue);
@@ -314,6 +315,10 @@ void main() {
       expect(tester.widget<Composer>(find.byType(Composer)).busy, isFalse);
       final first = h.follows.first;
       await tester.runAsync(() async => first.socket.item(first.id, syncSnapshot(1)));
+      await settleIo(tester, () => h.follows.length >= 2);
+      expect(h.state.controlReady, isFalse);
+      final current = h.follows.last;
+      await tester.runAsync(() async => current.socket.item(current.id, syncSnapshot(1)));
       await settleIo(tester, () => h.state.controlReady);
       await pumpFrames(tester);
       expect(writes(h), isEmpty);

@@ -1,36 +1,18 @@
-import 'dart:async';
 import 'dart:io';
 
+import 'package:dsh_app/pets/pet_overlay_actions.dart';
+import 'package:dsh_app/pets/pet_signals.dart';
+import 'package:dsh_app/pets/pet_state.dart';
 import 'package:dsh_app/state/chat_state.dart';
+import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
+import 'package:dsh_app/state/sessions_state.dart';
 import 'package:dsh_client/dsh_client.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/session_sync_host.dart';
-
-// Only the recovery deadline is controlled; socket I/O and all other timers
-// remain real. Timer's factory supplies a callback bound to the creating Zone.
-class _RecoveryDeadline implements Timer {
-  _RecoveryDeadline(this.callback);
-  final void Function() callback;
-  bool _active = true;
-  int _tick = 0;
-
-  @override
-  bool get isActive => _active;
-  @override
-  int get tick => _tick;
-  @override
-  void cancel() => _active = false;
-
-  void fire() {
-    if (!_active) throw StateError('recovery deadline was already cancelled');
-    _active = false;
-    _tick = 1;
-    callback();
-  }
-}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -92,7 +74,7 @@ void main() {
       final generation = h.client.mux.generation;
       final recovery = h.chat.resync();
       expect(identical(recovery, h.chat.resync()), isTrue, reason: 'one bounded recovery in flight');
-      await waitSync(() => h.follows.length == 7, 'fresh follow');
+      await waitSync(() => h.follows.length == 2, 'fresh follow');
       expect(h.state.controlReady, isFalse);
       expect(h.observedTurns, [1]);
       h.follows.last.socket.item(h.follows.last.id, syncSnapshot(2));
@@ -155,6 +137,44 @@ void main() {
     });
   }
 
+  test(
+    'connected history refusal allows explicit sync after authorization returns',
+    () => scenario((h) async {
+      h.follows.last.socket.event({
+        'type': 'waterfall',
+        'event': 'user-questions/request',
+        'eventId': 'answered-elsewhere',
+        'agentId': 'S',
+        'request': {
+          'questions': [
+            {'id': 'choice', 'question': 'Choose', 'options': <Object?>[]},
+          ],
+        },
+      });
+      await waitSync(() => h.state.singleQuestion != null, 'question');
+      await h.enter('same-generation-follow-retry');
+      final authority = h.host.acceptedAuthority;
+      h.host.acceptedAuthority = 'refused';
+      final pending = h.follows.last;
+      pending.socket.item(pending.id, {
+        ...syncSnapshot(2),
+        'cursor': 3,
+        'records': [syncEvent('step/start', 3, 2)],
+      });
+      await waitSync(() => h.state.streamLost, 'history refusal');
+      expect(h.client.mux.state, DshConnectionState.connected);
+      expect(h.state.controlReady, isFalse);
+      pending.socket.event({'type': 'cancel', 'eventId': 'answered-elsewhere'});
+      await waitSync(() => h.client.mux.pendingRequests.isEmpty, 'answered during refusal');
+      h.host.acceptedAuthority = authority;
+      h.followMode = 'snapshot';
+      expect(await h.chat.resync(), isTrue);
+      expect(h.state.questions, isEmpty);
+      expect(h.follows, hasLength(3));
+      expect(h.methods, isEmpty);
+    }),
+  );
+
   test('history repair must finish before snapshot unlock; retired late repair cannot overwrite recovery', () async {
     final hold = ReplyHold()..arm('session/page');
     await scenario((h) async {
@@ -176,7 +196,11 @@ void main() {
       expect(h.state.controlReady, isFalse);
       await h.chat.cancel();
       expect(h.methods, ['session/page']);
-      // A new explicit attempt supersedes the outstanding repaired snapshot.
+      // Switching away supersedes the outstanding repaired snapshot.
+      h.container.read(currentSessionProvider.notifier)
+        ..select('S')
+        ..select('other')
+        ..select('S');
       final recovery = h.chat.resync();
       await waitSync(() => h.follows.length == 3, 'replacement follow');
       h.follows.last.socket.item(h.follows.last.id, {
@@ -223,59 +247,237 @@ void main() {
   );
 
   test(
-    'manual recovery deadline cancels its follow; late snapshot cannot unlock',
+    'manual deadline leaves the follow alive for a 12 second snapshot',
     () => scenario((h) async {
       h.followMode = 'hold';
-      final deadlines = <_RecoveryDeadline>[];
-      var capturing = true;
-      late final Future<bool> recovery;
-      try {
-        recovery = runZoned<Future<bool>>(
-          h.chat.resync,
-          zoneSpecification: ZoneSpecification(
-            createTimer: (self, parent, zone, duration, callback) {
-              if (capturing && duration == const Duration(seconds: 10)) {
-                final timer = _RecoveryDeadline(callback);
-                deadlines.add(timer);
-                return timer;
-              }
-              return parent.createTimer(zone, duration, callback);
-            },
-          ),
-        );
-      } finally {
-        // Inherited async continuations must delegate every later timer.
-        capturing = false;
-      }
-      expect(deadlines, hasLength(1), reason: 'only the synchronous recovery timeout');
+      final recovery = h.chat.resync();
       await waitSync(() => h.follows.length == 2, 'recovery follow');
       final pending = h.follows.last;
-      expect(h.state.controlReady, isFalse);
-      expect(deadlines.single.isActive, isTrue);
-      deadlines.single.fire();
+      final delayed = Future<void>.delayed(const Duration(seconds: 12), () {
+        pending.socket.item(pending.id, syncSnapshot(2));
+      });
       expect(await recovery, isFalse);
       expect(h.state.controlReady, isFalse);
       expect(h.state.resyncing, isFalse);
-      await waitSync(
-        () => pending.socket.received.any((frame) => frame['type'] == 'cancel' && frame['streamId'] == pending.id),
-        'real mux cancel',
-      );
-      pending.socket.item(pending.id, syncSnapshot(2));
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      expect(h.state.controlReady, isFalse);
-      expect(h.observedTurns, [1]);
-      syncTrace('controlled recovery deadline', {
-        'capturedTimers': deadlines.length,
-        'deadlineTicks': deadlines.single.tick,
-        'cancelFrames': pending.socket.received
-            .where((frame) => frame['type'] == 'cancel' && frame['streamId'] == pending.id)
-            .toList(),
-        'lateSnapshotControlReady': h.state.controlReady,
-        'observedTurns': h.observedTurns,
-      });
+      final again = h.chat.resync();
+      await delayed;
+      await waitSync(() => h.state.controlReady, 'late snapshot');
+      expect(await again, isTrue);
+      expect(h.follows, hasLength(2));
+      expect(pending.socket.received.where((f) => f['type'] == 'cancel' && f['streamId'] == pending.id), isEmpty);
+      expect(h.observedTurns, [1, 2]);
+      expect(h.methods, isEmpty);
     }),
-    timeout: const Timeout(Duration(seconds: 20)),
   );
+
+  test(
+    'transient failures beyond six reopen on the same connection without writes',
+    () => scenario((h) async {
+      final generation = h.client.mux.generation;
+      h.followMode = 'error';
+      h.failFollow(h.follows.last.socket, h.follows.last.id);
+      await waitSync(() => h.follows.length >= 8, 'persistent retry');
+      expect(h.state.controlReady, isFalse);
+      h.followMode = 'snapshot';
+      await waitSync(() => h.state.controlReady, 'recovery');
+      expect(h.client.mux.generation, same(generation));
+      expect(h.methods, isEmpty);
+    }),
+  );
+
+  test(
+    'leaving a session retires the pending recovery',
+    () => scenario((h) async {
+      final selection = h.container.read(currentSessionProvider.notifier)..select('S');
+      h.followMode = 'hold';
+      final recovery = h.chat.resync();
+      await waitSync(() => h.follows.length == 2, 'recovery');
+      final pending = h.follows.last;
+      selection.select('other');
+      await waitSync(
+        () => pending.socket.received.any((f) => f['type'] == 'cancel' && f['streamId'] == pending.id),
+        'cancel',
+      );
+      expect(await recovery, isFalse);
+      pending.socket.item(pending.id, syncSnapshot(2));
+      expect(h.state.controlReady, isFalse);
+      selection.select('S');
+      await waitSync(() => h.follows.length == 3, 'resume');
+      expect(h.observedTurns, [1]);
+    }),
+  );
+
+  test('explicit overlay stop resumes a paused follow only for a valid target', () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final h = await SyncHarness.start(
+        overrides: [petStateProvider.overrideWithValue(const PetState(target: PetTarget(HostRef.local, 'S')))],
+      );
+      try {
+        h.container.read(currentSessionProvider.notifier)
+          ..select('S')
+          ..select('other');
+        h.followMode = 'hold';
+        h.failFollow(h.follows.last.socket, h.follows.last.id);
+        await waitSync(() => !h.state.controlReady, 'pause');
+        final actions = h.container.read(petOverlayActionsProvider);
+        final result = actions.handle(MethodCall('stop', {'host': HostRef.local.encode(), 'sessionId': 'S'}));
+        await waitSync(() => h.follows.length == 2, 'explicit background follow');
+        expect(h.methods, isEmpty);
+        h.follows.last.socket.item(h.follows.last.id, syncSnapshot(1));
+        expect(await result, isTrue);
+        expect(h.methods.where((method) => method == 'session/cancel'), hasLength(1));
+        expect(h.container.read(currentSessionProvider), 'other');
+        h.failFollow(h.follows.last.socket, h.follows.last.id);
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(h.follows, hasLength(2));
+      } finally {
+        await h.close();
+      }
+    }, RealSyncHttp());
+  });
+
+  test(
+    'a healthy background follow pauses when it later needs recovery',
+    () => scenario((h) async {
+      final selection = h.container.read(currentSessionProvider.notifier)
+        ..select('S')
+        ..select('other');
+      expect(h.state.controlReady, isTrue);
+      h.followMode = 'error';
+      h.failFollow(h.follows.last.socket, h.follows.last.id);
+      await waitSync(() => !h.state.controlReady, 'retire background follow');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(h.follows, hasLength(1));
+      h.followMode = 'snapshot';
+      selection.select('S');
+      await waitSync(() => h.state.controlReady, 'resume');
+      expect(h.follows, hasLength(2));
+    }),
+  );
+
+  test(
+    'leaving a disconnected session suppresses the old follow on reconnect',
+    () => scenario((h) async {
+      final selection = h.container.read(currentSessionProvider.notifier)..select('S');
+      final connection = h.container.read(activeConnectionProvider);
+      h.container.updateOverrides([activeConnectionProvider.overrideWithValue(const AsyncData(null))]);
+      await h.container.pump();
+      selection.select('other');
+      h.container.updateOverrides([activeConnectionProvider.overrideWithValue(connection)]);
+      await h.container.pump();
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(h.follows, hasLength(1));
+      selection.select('S');
+      await waitSync(() => h.state.controlReady, 'resume after reconnect');
+      expect(h.follows, hasLength(2));
+    }),
+  );
+
+  test(
+    'resumed snapshot drops withdrawn messages but preserves unseen optimistic sends',
+    () => scenario((h) async {
+      final selection = h.container.read(currentSessionProvider.notifier)..select('S');
+      expect(await h.chat.send('to withdraw', mode: SendMode.queue), isTrue);
+      final queued = h.state.pending.firstWhere((p) => p.text == 'to withdraw');
+      final follow = h.follows.last;
+      follow.socket.item(follow.id, {
+        'type': 'event',
+        'event': {
+          'type': 'agent/inbox/spliced',
+          'seq': 1,
+          'time': 1792700000001,
+          'data': {
+            'target': 'next-turn',
+            'start': 1,
+            'removedCount': 0,
+            'inserted': [
+              {
+                ...syncItem('local'),
+                'source': {'kind': 'user', 'rpcId': queued.requestId},
+              },
+            ],
+          },
+        },
+      });
+      await waitSync(() => h.state.pending.any((p) => p.inboxId == 'local'), 'placed local message');
+      expect(await h.chat.send('awaiting echo', mode: SendMode.queue), isTrue);
+      selection.select('other');
+      h.failFollow(follow.socket, follow.id);
+      await waitSync(() => !h.state.controlReady, 'paused');
+      h.backendRun = 2;
+      selection.select('S');
+      await waitSync(() => h.state.controlReady, 'resumed');
+      expect(h.state.pending.map((p) => p.text), unorderedEquals(['queue-run-2', 'awaiting echo']));
+      expect(h.methods, ['session/prompt', 'session/prompt']);
+    }),
+  );
+
+  for (final reconnect in [false, true]) {
+    test('retry now wakes backoff once (reconnect: $reconnect)', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final h = await SyncHarness.start(
+          muxOptions: const MuxOptions(autoReconnect: false, retryCaps: [Duration(seconds: 30)]),
+        );
+        try {
+          h.followMode = 'hold';
+          h.failFollow(h.follows.last.socket, h.follows.last.id);
+          await waitSync(() => h.state.retrySeconds > 0, 'backoff');
+          if (reconnect) {
+            h.client.mux.reconnect();
+            await waitSync(() => h.client.mux.generation?.number == 2, 'reconnect');
+          }
+          final ready = h.chat.resync();
+          expect(h.chat.resync(), same(ready));
+          await waitSync(() => h.follows.length == 2, 'immediate retry');
+          expect(h.state.retrySeconds, 0);
+          expect(h.state.controlReady, isFalse);
+          h.follows.last.socket.item(h.follows.last.id, syncSnapshot(2));
+          expect(await ready, isTrue);
+          expect(h.state.feedback, ChatFeedback.synced);
+          expect(h.methods, isEmpty);
+        } finally {
+          await h.close();
+        }
+      }, RealSyncHttp());
+    });
+  }
+  for (final reason in ['completed', 'aborted']) {
+    test(
+      'stop confirmation follows the actual turn end: $reason',
+      () => scenario((h) async {
+        await h.chat.cancel();
+        expect(h.state.stopping, isTrue);
+        final end = syncEvent('turn/end', 1, 1);
+        ((end['event'] as Map)['data'] as Map)['reason'] = {
+          'kind': reason,
+          'reason': {'kind': 'user'},
+        };
+        h.follows.last.socket.item(h.follows.last.id, end);
+        await waitSync(() => !h.state.stopping, 'turn end');
+        expect(h.state.feedback, reason == 'aborted' ? ChatFeedback.stopped : ChatFeedback.none);
+      }),
+    );
+  }
+
+  test(
+    'stop rejection releases the button and retry clears failure',
+    () => scenario((h) async {
+      final cancel = h.host.handlers['session/cancel']!;
+      h.host.handlers['session/cancel'] = (_) => {
+        'ok': false,
+        'error': {'code': 'denied', 'message': 'failed'},
+      };
+      await h.chat.cancel();
+      expect(h.state.feedback, ChatFeedback.stopFailed);
+      expect(h.state.stopping, isFalse);
+      h.host.handlers['session/cancel'] = cancel;
+      await h.chat.cancel();
+      expect(h.state.feedback, ChatFeedback.none);
+      expect(h.state.stopping, isTrue);
+      expect(h.methods.where((m) => m == 'session/cancel'), hasLength(2));
+    }),
+  );
+
   test('immediate epoch revocation blocks controls even before a UI sync event', () async {
     await HttpOverrides.runWithHttpOverrides(() async {
       SessionFollowEpoch? epoch;

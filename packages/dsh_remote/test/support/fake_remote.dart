@@ -771,6 +771,9 @@ class FakeRemoteHost {
   /// Unary handlers by endpoint; default: `gateway/not-found`.
   final Map<String, Map<String, Object?> Function(Map<String, Object?> args)> handlers = {};
 
+  bool dropFollowAck = false;
+  bool rejectNextRead = false;
+
   /// Called for each non-`$events` stream a client opens.
   void Function(FakeHostStream stream)? onOpen;
 
@@ -1037,8 +1040,8 @@ class FakeRemoteHost {
     rpcMethods.add(method);
     void respond(Object? result) =>
         connection.send(RemoteMessage('rpc.response', {'requestId': message.id, 'result': result}));
-    void reject(String code, String text) => connection.send(
-      RemoteMessage('rpc.error', {'requestId': message.id, 'code': code, 'message': text, 'retryable': false}),
+    void reject(String code, String text, {bool retryable = false}) => connection.send(
+      RemoteMessage('rpc.error', {'requestId': message.id, 'code': code, 'message': text, 'retryable': retryable}),
     );
     switch (method) {
       case 'harness.transport.describe':
@@ -1074,7 +1077,7 @@ class FakeRemoteHost {
           (params['payload']! as Map).cast<String, Object?>(),
         );
         connection.streams[streamId] = stream;
-        respond({'opened': true, 'streamId': streamId});
+        if (endpoint != 'session/follow' || !dropFollowAck) respond({'opened': true, 'streamId': streamId});
         if (endpoint == r'$events') {
           eventStreams[connection.connectionId] = stream;
           stream.push({
@@ -1121,6 +1124,10 @@ class FakeRemoteHost {
           });
         }
       case 'harness.remote.transfer.read':
+        if (rejectNextRead) {
+          rejectNextRead = false;
+          return reject('RATE_LIMITED', 'Try again later.', retryable: true);
+        }
         final out = connection.transfers[params['transferId']]!['out']! as List<int>;
         final index = params['index']! as int;
         final start = index * 512 * 1024;

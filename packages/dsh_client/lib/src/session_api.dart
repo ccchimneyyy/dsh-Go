@@ -68,6 +68,7 @@ class WatchOptions {
     this.includeHostEvents = true,
     this.includeConnectionEvents = true,
     this.includeSyncEvents = false,
+    this.keepRetrying = false,
     this.hostRequestGrace = const Duration(seconds: 3),
   });
 
@@ -106,6 +107,10 @@ class WatchOptions {
   /// discontinuity. Emit local [SessionSyncEvent]s and reopen on log gaps;
   /// the default read-only stream retains its snapshot-first contract.
   final bool includeSyncEvents;
+
+  /// Keep an interactive follow alive through prolonged network failures.
+  /// Protocol errors and refusals retain their normal limits.
+  final bool keepRetrying;
 
   /// Reconcile requests not redelivered after a new Host ready generation.
   final Duration hostRequestGrace;
@@ -961,11 +966,16 @@ class _SessionWatch {
   };
 
   /// Sleeps [delay]; false when the watch stopped meanwhile.
-  Future<bool> _sleep(Duration delay) async {
+  Future<bool> _sleep(Duration delay, {bool retry = false}) async {
     final wake = _wake = Completer<bool>();
-    final timer = Timer(delay, () {
+    void resume() {
       if (!wake.isCompleted) wake.complete(true);
-    });
+    }
+
+    final timer = Timer(delay, resume);
+    if (retry && options.includeSyncEvents) {
+      _emit(SessionSyncEvent(_epoch!, retry: (delay: delay, now: resume)));
+    }
     final awake = await wake.future;
     timer.cancel();
     return awake && !_stopped;
@@ -974,7 +984,7 @@ class _SessionWatch {
   /// Same jitter as the mux's own reconnects.
   Future<bool> _backoff(int attempt) {
     final caps = client.mux.options.retryCaps;
-    return _sleep(caps[min(attempt, caps.length - 1)] * (0.5 + _random.nextDouble() * 0.5));
+    return _sleep(caps[min(attempt, caps.length - 1)] * (0.5 + _random.nextDouble() * 0.5), retry: true);
   }
 
   /// Waits for the next ready generation (a new login); false once the client
@@ -997,6 +1007,9 @@ class _SessionWatch {
     if (_stopped) return false;
     if (error is DshCarrierRefusedException ||
         error is DshHttpException && (error.statusCode == 401 || error.statusCode == 403)) {
+      // A refused history read may leave the mux connected indefinitely.
+      // Surface it to interactive callers so an explicit retry can reopen.
+      if (options.keepRetrying && client.mux.state == DshConnectionState.connected) return false;
       return _nextGeneration();
     }
     final transient =
@@ -1004,7 +1017,8 @@ class _SessionWatch {
         error is DshProtocolException ||
         error is DshHttpException && (error.statusCode >= 500 || error.statusCode == 408 || error.statusCode == 429) ||
         error is DshRemoteException && (error.code == 'gateway/internal' || error.details['retryable'] == true);
-    if (!transient || ++_failures >= 6) return false;
+    if (!transient) return false;
+    if (++_failures >= 6 && (!options.keepRetrying || error is DshProtocolException)) return false;
     return _backoff(_failures - 1);
   }
 
@@ -1029,11 +1043,18 @@ class _SessionWatch {
       if (_stopped) break;
       final stream = client.mux.open('session/follow', {'request': _followRequest()});
       _current = stream;
+      // An acknowledged open can still stall before its first frame.
+      // Allow for the remote open (15 s), chunk transfer (65 s) and cleanup.
+      // A quiet conversation after the snapshot has no such deadline.
+      final firstFrame = options.keepRetrying
+          ? Timer(const Duration(minutes: 2), () => unawaited(stream.cancel()))
+          : null;
       try {
         var opened = false;
         await for (final item in stream.items) {
           if (_stopped) break;
           if (!opened) {
+            firstFrame?.cancel();
             final first = parseFollowFrame(sessionId, item, isResync: _lastSeq >= 0);
             if (first is! SessionSnapshotEvent) throw const _Resync('follow opened without snapshot');
             await _onSnapshot(first);
@@ -1083,6 +1104,8 @@ class _SessionWatch {
         if (await _recover(error)) continue;
         if (!_stopped) _controller.addError(error);
         break;
+      } finally {
+        firstFrame?.cancel();
       }
     }
     _epoch?.retire();
